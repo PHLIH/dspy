@@ -3,6 +3,7 @@ import importlib
 import json
 import logging
 import types
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
@@ -242,17 +243,29 @@ class Evaluate:
         )
 
     @staticmethod
-    def _prepare_results_output(
-            results: list[tuple["dspy.Example", "dspy.Example", Any]], metric_name: str
-    ):
+    def _prepare_results_output(results: list[tuple["dspy.Example", "dspy.Example", Any]], metric_name: str):
         return [
-            (
-                merge_dicts(example, prediction) | {metric_name: score}
-                if prediction_is_dictlike(prediction)
-                else example.toDict() | {"prediction": prediction, metric_name: score}
-            )
+            Evaluate._build_result_row(example, prediction, score, metric_name)
             for example, prediction, score in results
         ]
+
+    @staticmethod
+    def _build_result_row(example: "dspy.Example", prediction: Any, score: Any, metric_name: str) -> dict[str, Any]:
+        """Flatten one `(example, prediction, score)` triple into a CSV/JSON row.
+
+        The metric column and the `prediction` column are part of the export format,
+        so they keep their names even when the example carries a field with the same
+        name; such a field is the one that gets a numeric suffix.
+        """
+        if prediction_is_dictlike(prediction):
+            row = merge_dicts(example, prediction, reserved=(metric_name,))
+        else:
+            fields = _record_fields(example)
+            renamed = _allocate_names(fields, reserved=("prediction", metric_name))
+            row = {renamed[field]: value for field, value in fields.items()}
+            row["prediction"] = prediction
+        row[metric_name] = score
+        return row
 
     def _construct_result_table(
         self, results: list[tuple["dspy.Example", "dspy.Example", Any]], metric_name: str
@@ -320,25 +333,83 @@ def prediction_is_dictlike(prediction):
     return hasattr(prediction, "items") and callable(prediction.items)
 
 
-def merge_dicts(d1, d2) -> dict:
-    # Convert to dict if objects have toDict method (e.g., Example objects)
-    if hasattr(d1, "toDict"):
-        d1 = d1.toDict()
-    if hasattr(d2, "toDict"):
-        d2 = d2.toDict()
+def _first_free_name(name: str, taken: set[str]) -> str:
+    """Return `name`, or the first unused `name_<n>` (n >= 2) when it is taken."""
+    if name not in taken:
+        return name
 
-    merged = {}
-    for k, v in d1.items():
-        if k in d2:
-            merged[f"example_{k}"] = v
-        else:
-            merged[k] = v
+    suffix = 2
+    while f"{name}_{suffix}" in taken:
+        suffix += 1
+    return f"{name}_{suffix}"
 
-    for k, v in d2.items():
-        if k in d1:
-            merged[f"pred_{k}"] = v
-        else:
-            merged[k] = v
+
+def _record_fields(record: Any) -> dict[str, Any]:
+    """Return the fields of an example/prediction-like record as a plain dict."""
+    # Convert to dict if objects have a toDict method (e.g., Example objects)
+    if hasattr(record, "toDict"):
+        return record.toDict()
+    return dict(record.items())
+
+
+def _allocate_names(names: Iterable[str], reserved: Iterable[str] = ()) -> dict[str, str]:
+    """Map record field names onto the output names of a flattened result row.
+
+    `reserved` holds the output names that must keep their meaning, such as
+    `example_<field>`, `pred_<field>`, `prediction` and the metric column. A field
+    whose own name is reserved keeps it and is renamed with a numeric suffix
+    instead, so every field still reaches the row under a name of its own.
+
+    Names that are not reserved keep their own name, and no suffix can reuse a name
+    that another field already holds, so two fields never end up on the same key.
+    """
+    reserved_names = set(reserved)
+    names = list(names)
+
+    allocated = {name: name for name in names if name not in reserved_names}
+    taken = set(names) | reserved_names
+    for name in names:
+        if name in allocated:
+            continue
+        allocated[name] = _first_free_name(name, taken)
+        taken.add(allocated[name])
+
+    return allocated
+
+
+def merge_dicts(d1: Any, d2: Any, *, reserved: Iterable[str] = ()) -> dict[str, Any]:
+    """Merge an example record and a prediction record into one flat result row.
+
+    Fields carried by both records are namespaced as `example_<field>` and
+    `pred_<field>` so that neither value is lost, while a field carried by only one
+    of the two records keeps its own name.
+
+    The namespaced names are part of the export format, so they always keep their
+    plain form, and a record field that already uses such a name (an `answer` next
+    to an `example_answer`, say) is the one that receives a numeric suffix. Because
+    every output name is allocated before anything is written, a field being listed
+    twice cannot decide which value keeps its usual name, and no value is silently
+    dropped. `reserved` lets the caller claim further output names up front, e.g. the
+    metric column that is added to the row afterwards.
+    """
+    example_fields = _record_fields(d1)
+    prediction_fields = _record_fields(d2)
+    shared = example_fields.keys() & prediction_fields.keys()
+
+    sources = (("example", example_fields), ("pred", prediction_fields))
+    namespaced = {
+        (prefix, field): f"{prefix}_{field}" for prefix, fields in sources for field in fields if field in shared
+    }
+    # Fields present in only one of the two records: these sets are disjoint, so a
+    # plain name is enough to look a field up again below.
+    single_sided = [field for field in example_fields if field not in shared]
+    single_sided += [field for field in prediction_fields if field not in shared]
+    renamed = _allocate_names(single_sided, reserved=[*reserved, *namespaced.values()])
+
+    merged: dict[str, Any] = {}
+    for prefix, fields in sources:
+        for field, value in fields.items():
+            merged[namespaced[(prefix, field)] if field in shared else renamed[field]] = value
 
     return merged
 

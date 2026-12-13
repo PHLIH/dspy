@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 
 import dspy
-from dspy.evaluate.evaluate import Evaluate, EvaluationResult
+from dspy.evaluate.evaluate import Evaluate, EvaluationResult, merge_dicts
 from dspy.evaluate.metrics import answer_exact_match
 from dspy.predict import Predict
 from dspy.utils.callback import ACTIVE_CALL_ID, BaseCallback
@@ -512,6 +512,157 @@ def test_evaluate_save_as_csv_with_history():
         import os
         if os.path.exists(temp_csv):
             os.unlink(temp_csv)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"answer": "gold", "example_answer": "worked example"},
+        {"example_answer": "worked example", "answer": "gold"},
+    ],
+    ids=["gold-declared-first", "worked-example-declared-first"],
+)
+def test_save_as_json_keeps_example_field_shadowing_a_namespaced_key(tmp_path, fields):
+    """A devset field named like a namespaced key must not overwrite the label column.
+
+    Regression test for https://github.com/stanfordnlp/dspy/issues/11056: the exported
+    row used to depend on which of the two colliding fields was written last, so either
+    the gold label or the example field was dropped without any error.
+    """
+
+    def program(question):
+        return dspy.Prediction(answer="prediction")
+
+    def metric(example, prediction):
+        return 1
+
+    output = tmp_path / "scores.json"
+    Evaluate(
+        devset=[dspy.Example(question="q", **fields).with_inputs("question")],
+        metric=metric,
+        num_threads=1,
+        display_progress=False,
+        save_as_json=str(output),
+    )(program)
+
+    rows = json.loads(output.read_text())
+    assert len(rows) == 1
+    # Both values survive, and the namespaced label column keeps its usual name.
+    assert rows[0] == {
+        "question": "q",
+        "example_answer": "gold",
+        "example_answer_2": "worked example",
+        "pred_answer": "prediction",
+        "metric": 1,
+    }
+
+
+def test_save_as_csv_keeps_example_field_shadowing_a_namespaced_key(tmp_path):
+    """The CSV writer reads the same row builder, so it must stay lossless too."""
+
+    def program(question):
+        return dspy.Prediction(answer="prediction")
+
+    def metric(example, prediction):
+        return 1
+
+    output = tmp_path / "scores.csv"
+    example = dspy.Example(question="q", answer="gold", example_answer="worked example").with_inputs("question")
+    Evaluate(
+        devset=[example],
+        metric=metric,
+        num_threads=1,
+        display_progress=False,
+        save_as_csv=str(output),
+    )(program)
+
+    with output.open(newline="", encoding="utf-8") as csvfile:
+        rows = list(csv.DictReader(csvfile))
+
+    assert rows == [
+        {
+            "question": "q",
+            "example_answer": "gold",
+            "example_answer_2": "worked example",
+            "pred_answer": "prediction",
+            "metric": "1",
+        }
+    ]
+
+
+def test_merge_dicts_keeps_prediction_field_shadowing_a_namespaced_key():
+    """The mirrored case of the issue: the prediction side can be the one overwritten."""
+    example = dspy.Example(question="q", answer="gold")
+    prediction = dspy.Prediction(answer="prediction", pred_answer="note", pred_answer_2="another note")
+
+    assert merge_dicts(example, prediction) == {
+        "question": "q",
+        "example_answer": "gold",
+        "pred_answer": "prediction",
+        # A suffix never reuses a name that another field already holds, so the
+        # colliding `pred_answer` skips the existing `pred_answer_2`.
+        "pred_answer_3": "note",
+        "pred_answer_2": "another note",
+    }
+
+
+def test_merge_dicts_keeps_fields_shadowing_a_reserved_column():
+    """Reserved output names (the metric column) win over a devset field of the same name."""
+    example = dspy.Example(question="q", answer="gold", graded="recorded")
+    prediction = dspy.Prediction(answer="prediction")
+
+    assert merge_dicts(example, prediction, reserved=("graded",)) == {
+        "question": "q",
+        "example_answer": "gold",
+        "graded_2": "recorded",
+        "pred_answer": "prediction",
+    }
+
+
+def test_merge_dicts_is_independent_of_field_order():
+    """The same record must export the same row whatever order its fields were built in."""
+    first = dspy.Example(question="q", answer="gold", example_answer="worked example")
+    second = dspy.Example(question="q", example_answer="worked example", answer="gold")
+    prediction = dspy.Prediction(answer="prediction")
+
+    assert merge_dicts(first, prediction) == merge_dicts(second, prediction)
+    assert sorted(merge_dicts(first, prediction).items()) == sorted(merge_dicts(second, prediction).items())
+
+
+def test_save_as_json_keeps_example_fields_shadowing_output_columns(tmp_path):
+    """A non-dict-like prediction used to overwrite `prediction` and the metric column."""
+
+    def program(question):
+        return "raw answer"
+
+    def exact_match(example, prediction):
+        return int(prediction == "raw answer")
+
+    example = dspy.Example(
+        question="q",
+        prediction="example side",
+        exact_match="recorded",
+    ).with_inputs("question")
+
+    output = tmp_path / "scores.json"
+    Evaluate(
+        devset=[example],
+        metric=exact_match,
+        num_threads=1,
+        display_progress=False,
+        save_as_json=str(output),
+    )(program)
+
+    rows = json.loads(output.read_text())
+    assert rows == [
+        {
+            "question": "q",
+            "prediction": "raw answer",
+            "exact_match": 1,
+            "prediction_2": "example side",
+            "exact_match_2": "recorded",
+        }
+    ]
 
 
 @pytest.mark.parametrize("example_order", [(0, 1), (1, 0)])
